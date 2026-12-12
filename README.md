@@ -1,5 +1,7 @@
 # open-geo
 
+[![CI](https://github.com/TheMamunZx/open-geo/actions/workflows/ci.yml/badge.svg)](https://github.com/TheMamunZx/open-geo/actions/workflows/ci.yml)
+
 **A zero-dependency GEO audit engine plus an Agent Skill for AI search visibility.**
 
 `open-geo` measures how well a website is set up to be **found, understood, and cited by AI answer
@@ -90,6 +92,13 @@ Useful flags:
 - `--max-pages N` — sample up to `N` internal pages in addition to the homepage (default `5`).
 - `--pretty` — human-readable report instead of raw JSON.
 - `--timeout S` — per-request timeout in seconds (default `10`).
+- `--compare <competitor_url>` — also audit a competitor URL and include a side-by-side
+  comparison (score, per-pillar deltas, competitor advantages) in the output.
+- `--export-llms <file>` — generate and write a spec-compliant `llms.txt` (UTF-8) built
+  strictly from real audited metadata and real sitemap URLs.
+- `--report <file>` — generate and write a shareable Markdown GEO audit report (UTF-8)
+  containing the scorecard, main content & citation signals, prioritized issues, and the
+  competitor comparison table when `--compare` is used.
 
 ## GEO audit breakdown
 
@@ -104,6 +113,22 @@ The deterministic score is 0–100 across five categories:
 | Freshness & Trust | 10 | Date signals, HTTPS, author attribution |
 | **Total** | **100** | |
 
+## v1.1.0 — Smart content parsing, compare mode, and exporters
+
+- **UI-chrome-free main content:** question headings, answer-first leads, and citation signals are
+  extracted from primary content (`<article>`/clean `<main>`/`<body>`) only — UI chrome
+  (`<nav>`, `<header>`, `<footer>`, `<aside>`, `<form>`, `<dialog>`) is ignored, so widget
+  headings are no longer mistaken for content FAQs.
+- **Answer-First lead:** detects a substantive 30–80 word lead paragraph in primary content
+  (`has_answer_first_lead`) and surfaces a medium finding when primary pages lack one.
+- **Citation signals:** `stats_count` (percentages, currency, multipliers, years, comparisons)
+  and `external_links_count` / `authority_outbound_links` (`.gov`, `.edu`, Wikipedia, arXiv, DOI,
+  GitHub, W3C, IETF, MDN) are computed inside primary content.
+- **`--compare <competitor_url>`:** side-by-side score, per-pillar deltas, and competitor
+  advantages.
+- **`--export-llms <file>` / `--report <file>`:** write a spec-compliant `llms.txt` and a
+  shareable Markdown audit report from real audited data only.
+
 The full point-by-point rubric lives in
 [`skills/open-geo/references/geo-rubric.md`](skills/open-geo/references/geo-rubric.md); copy-paste
 JSON-LD / `llms.txt` / `robots.txt` templates live in
@@ -113,10 +138,15 @@ JSON-LD / `llms.txt` / `robots.txt` templates live in
 
 ```
 open-geo/
+├── .github/
+│   └── workflows/
+│       └── ci.yml                # GitHub Actions CI (Python 3.11 + 3.12)
 ├── install.ps1                  # Windows PowerShell installer
 ├── install.sh                   # macOS / Linux / Git Bash installer
 ├── README.md
 ├── LICENSE                      # MIT
+├── tests/
+│   └── test_geo_audit.py        # Offline unit tests (stdlib only)
 └── skills/
     └── open-geo/
         ├── SKILL.md             # Agent Skill definition + 4-phase protocol

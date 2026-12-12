@@ -21,6 +21,7 @@ import json
 import re
 import ssl
 import sys
+import time
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -63,6 +64,44 @@ QUESTION_HEADING_RE = re.compile(
     r"^(?:what|why|how|when|where|who|whom|whose|which|can|could|do|does|did|is|are|was|were|should|will|would)\b",
     re.IGNORECASE,
 )
+
+# UI-chrome tags whose text is boilerplate rather than primary page content.
+CHROME_TAGS = {"nav", "header", "footer", "aside", "form", "dialog"}
+# Lead paragraph thresholds.
+LEAD_PARAGRAPH_MIN_WORDS = 15       # substantive paragraph floor
+ANSWER_FIRST_MIN_WORDS = 30         # concise answer block floor
+ANSWER_FIRST_MAX_WORDS = 80         # concise answer block ceiling
+LEAD_PREVIEW_CHARS = 160
+
+# Quantitative / citation signals scanned inside primary content only.
+STATS_RE = re.compile(
+    r"""(?ix)
+    \d+(?:\.\d+)?%                          # percentage (42%)
+    | [\$€£¥₹]\s*\d+(?:[.,]\d+)?             # currency ($1,200 / \u20ac50)
+    | \d+(?:\.\d+)?\s*[kmb]\b                # scale (1.5M, 3k, 2B)
+    | \d+(?:\.\d+)?\s*x\b                    # multiplier (3x, 10x)
+    | \b(?:19|20)\d{2}\b                     # year with context (19xx / 20xx)
+    | [<>]=?\s*\d+(?:\.\d+)?                 # numeric comparison (>= 50)
+    | \d+(?:\.\d+)?\s*[<>]=?                 # numeric comparison (50 >)
+    | (?:over|under|above|below|more than|less than|greater than|fewer than)
+      \s+\d+(?:\.\d+)?                       # worded comparison (more than 50)
+    | (?:at least|at most|no less than|no more than|exceeds|surpasses)
+      \s+\d+(?:\.\d+)?                       # bounded comparison
+    """,
+)
+
+# High-trust outbound domains used for authority-outbound-link signals.
+AUTHORITY_SUFFIXES = (".gov", ".edu")
+AUTHORITY_DOMAINS = {
+    "wikipedia.org",
+    "wikidata.org",
+    "arxiv.org",
+    "doi.org",
+    "github.com",
+    "w3.org",
+    "ietf.org",
+    "developer.mozilla.org",
+}
 
 ARTICLE_TYPES = {
     "Article",
@@ -139,8 +178,25 @@ def decode_body(raw_bytes: bytes, content_type: str, content_encoding: str) -> s
         return data.decode("utf-8", errors="replace")
 
 
-def fetch_url(url: str, timeout: float, accept: str = "*/*") -> dict[str, Any]:
-    """Fetch a URL safely using urllib, returning structured metadata and body."""
+# Transient HTTP status codes that warrant an automatic retry.
+TRANSIENT_STATUSES = {502, 503, 504}
+# Transient network exceptions that warrant an automatic retry.
+# ConnectionResetError is a subclass of OSError and is covered here too.
+TRANSIENT_EXCEPTIONS = (
+    urllib.error.URLError,
+    TimeoutError,
+    http.client.HTTPException,
+    ssl.SSLError,
+    OSError,
+)
+
+
+def _fetch_once(url: str, timeout: float, accept: str = "*/*") -> tuple[dict[str, Any], bool]:
+    """Perform a single HTTP fetch attempt.
+
+    Returns (result, should_retry). should_retry is True only for transient
+    failures (SSL/URL/timeout errors, or HTTP 502/503/504).
+    """
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": accept,
@@ -184,6 +240,7 @@ def fetch_url(url: str, timeout: float, accept: str = "*/*") -> dict[str, Any]:
                     "truncated": truncated,
                 }
             )
+        return result, False
     except urllib.error.HTTPError as exc:
         resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
         ctype = resp_headers.get("content-type", "")
@@ -204,16 +261,44 @@ def fetch_url(url: str, timeout: float, accept: str = "*/*") -> dict[str, Any]:
                 "error": f"HTTP {exc.code}: {exc.reason}",
             }
         )
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        http.client.HTTPException,
-        ssl.SSLError,
-        OSError,
-        ValueError,
-    ) as exc:
+        return result, exc.code in TRANSIENT_STATUSES
+    except TRANSIENT_EXCEPTIONS as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
+        return result, True
+    except ValueError as exc:
+        # Bad URL / invalid value: not transient, never retry.
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        return result, False
 
+
+def fetch_url(url: str, timeout: float, accept: str = "*/*") -> dict[str, Any]:
+    """Fetch a URL safely using urllib, with 1 automatic retry (0.5s delay) on
+    transient network errors so intermittent SSL EOFs do not fail the audit."""
+    max_retries = 1
+    retry_delay = 0.5
+    result: dict[str, Any] = {
+        "requested_url": url,
+        "final_url": url,
+        "status": None,
+        "ok": False,
+        "content_type": "",
+        "headers": {},
+        "size_bytes": 0,
+        "text": "",
+        "error": None,
+    }
+    last_error: str | None = None
+    for attempt in range(max_retries + 1):
+        attempt_result, should_retry = _fetch_once(url, timeout, accept)
+        result = attempt_result
+        last_error = result.get("error") or (f"HTTP {result.get('status')}" if result.get("status") else None)
+        if result["ok"] or not should_retry:
+            return result
+        if attempt < max_retries:
+            time.sleep(retry_delay)
+    # Retries exhausted: surface the last transient error.
+    result["ok"] = False
+    result["error"] = (last_error or "transient network error") + " (retries exhausted)"
     return result
 
 
@@ -643,6 +728,54 @@ class _GeoHTMLParser(HTMLParser):
         # Track SPA root container depth/text
         self._spa_stack: list[dict[str, Any]] = []
 
+        # UI chrome vs primary content tracking
+        self._chrome_depth = 0
+        self._article_depth = 0
+        # Stack of open <main> elements; each entry is True once that <main>
+        # is known to contain a chrome descendant (nav/footer/aside/form/dialog),
+        # i.e. it is acting as a full-page shell wrapper rather than a content
+        # landmark. Direct text of a shell <main> is not primary content.
+        self._main_stack: list[bool] = []
+        self._main_polluted_count = 0
+        self._in_body = False
+
+        self.main_text_chunks: list[str] = []
+        self.main_content_headings: list[str] = []
+
+        # Lead paragraph capture state (first substantive <p> in primary content)
+        self.lead_paragraph: str | None = None
+        self._lead_candidate_active = False
+        self._lead_candidate_depth = 0
+        self._lead_candidate_text: list[str] = []
+
+        # Outbound links found inside primary content (raw hrefs, resolved later)
+        self.primary_link_hrefs: list[str] = []
+
+        # Was the currently open heading started inside primary content?
+        self._heading_in_primary = False
+
+    def _main_depth(self) -> int:
+        return len(self._main_stack)
+
+    def _is_in_primary(self) -> bool:
+        """True when the current parse position is inside primary page content.
+
+        Primary content is inside <article>, or inside a "clean" <main>
+        landmark (<main> elements that contain chrome descendants are treated
+        as full-page shell wrappers), or inside non-chrome <body>. Chrome tags
+        always take precedence over primary landmarks.
+        """
+        if self._article_depth > 0:
+            return True
+        if self._main_depth() > self._main_polluted_count:
+            return True
+        return (
+            self._chrome_depth == 0
+            and self._in_body
+            and self._main_depth() == 0
+            and self._article_depth == 0
+        )
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs if k}
@@ -651,6 +784,18 @@ class _GeoHTMLParser(HTMLParser):
             self._in_head = True
         elif tag_l == "body":
             self._in_head = False
+            self._in_body = True
+
+        if tag_l in CHROME_TAGS:
+            self._chrome_depth += 1
+            # Chrome inside <main> marks that <main> as a shell wrapper.
+            if self._main_stack:
+                self._main_stack = [True] * len(self._main_stack)
+                self._main_polluted_count = len(self._main_stack)
+        elif tag_l == "main":
+            self._main_stack.append(False)
+        elif tag_l == "article":
+            self._article_depth += 1
 
         if tag_l == "html" and not self.lang:
             lang_val = attr_map.get("lang", "").strip()
@@ -687,6 +832,8 @@ class _GeoHTMLParser(HTMLParser):
             href = attr_map.get("href", "").strip()
             if href and not href.startswith(("#", "mailto:", "tel:", "javascript:")):
                 self.internal_links.append(href)
+                if self._is_in_primary():
+                    self.primary_link_hrefs.append(href)
 
         if tag_l == "title":
             self._in_title = True
@@ -694,6 +841,7 @@ class _GeoHTMLParser(HTMLParser):
         if tag_l in {"h1", "h2", "h3"}:
             self._current_heading = tag_l
             self._heading_buf = []
+            self._heading_in_primary = self._is_in_primary()
 
         if tag_l in {"ul", "ol"}:
             self.lists_count += 1
@@ -730,6 +878,19 @@ class _GeoHTMLParser(HTMLParser):
             for item in self._spa_stack:
                 item["depth"] += 1
 
+        # Begin tracking the first substantive paragraph inside primary content.
+        if (
+            tag_l == "p"
+            and self.lead_paragraph is None
+            and self._is_in_primary()
+        ):
+            if self._lead_candidate_active:
+                self._lead_candidate_depth += 1
+            else:
+                self._lead_candidate_active = True
+                self._lead_candidate_depth = 1
+                self._lead_candidate_text = []
+
     def handle_endtag(self, tag: str) -> None:
         tag_l = tag.lower()
 
@@ -739,12 +900,27 @@ class _GeoHTMLParser(HTMLParser):
         if tag_l == "title":
             self._in_title = False
 
+        if tag_l == "body":
+            self._in_body = False
+
+        if tag_l in CHROME_TAGS and self._chrome_depth > 0:
+            self._chrome_depth -= 1
+        elif tag_l == "main" and self._main_stack:
+            was_polluted = self._main_stack.pop()
+            if was_polluted:
+                self._main_polluted_count -= 1
+        elif tag_l == "article" and self._article_depth > 0:
+            self._article_depth -= 1
+
         if tag_l in {"h1", "h2", "h3"} and self._current_heading == tag_l:
             heading_text = " ".join("".join(self._heading_buf).split())
             if heading_text:
                 self.headings[tag_l].append(heading_text)
+                if tag_l in {"h2", "h3"} and self._heading_in_primary:
+                    self.main_content_headings.append(heading_text)
             self._current_heading = None
             self._heading_buf = []
+            self._heading_in_primary = False
 
         if tag_l == "time" and self._in_time:
             text_val = " ".join("".join(self._time_buf).split())
@@ -764,6 +940,19 @@ class _GeoHTMLParser(HTMLParser):
 
         if tag_l == "noscript":
             self._in_noscript = False
+
+        if tag_l == "p" and self._lead_candidate_active:
+            self._lead_candidate_depth -= 1
+            if self._lead_candidate_depth <= 0:
+                self._lead_candidate_active = False
+                if self.lead_paragraph is None:
+                    candidate = " ".join("".join(self._lead_candidate_text).split())
+                    self._lead_candidate_text = []
+                    candidate_words = len(
+                        re.findall(r"\b\w+\b", candidate, re.UNICODE)
+                    )
+                    if candidate_words >= LEAD_PARAGRAPH_MIN_WORDS:
+                        self.lead_paragraph = candidate
 
         if tag_l in self.SKIP_TEXT_TAGS and self._skip_depth > 0:
             self._skip_depth -= 1
@@ -804,6 +993,10 @@ class _GeoHTMLParser(HTMLParser):
                 item["text"].append(data)
         if data.strip():
             self.visible_text_chunks.append(data)
+        if self._is_in_primary():
+            self.main_text_chunks.append(data)
+        if self._lead_candidate_active and self._is_in_primary():
+            self._lead_candidate_text.append(data)
 
 
 def is_question_heading(text: str) -> bool:
@@ -815,6 +1008,70 @@ def is_question_heading(text: str) -> bool:
         return True
     words = stripped.split()
     return len(words) >= 3 and bool(QUESTION_HEADING_RE.match(stripped))
+
+
+def _is_authority_host(host: str) -> bool:
+    """True if a host is a high-trust source (.gov/.edu or known authority domain)."""
+    host_l = host.lower().strip()
+    if host_l.startswith("www."):
+        host_l = host_l[4:]
+    if host_l in AUTHORITY_DOMAINS:
+        return True
+    return any(host_l.endswith(suffix) for suffix in AUTHORITY_SUFFIXES)
+
+
+def _empty_main_content() -> dict[str, Any]:
+    """Empty main-content payload for pages that could not be parsed."""
+    return {
+        "word_count": 0,
+        "question_headings": [],
+        "lead_paragraph_words": 0,
+        "lead_paragraph_preview": "",
+        "has_answer_first_lead": False,
+        "stats_count": 0,
+        "external_links_count": 0,
+        "authority_outbound_links": 0,
+    }
+
+
+def _build_main_content(parser: _GeoHTMLParser, final_url: str) -> dict[str, Any]:
+    """Derive UI-chrome-aware main content & citation signals for one page."""
+    main_text = " ".join("".join(parser.main_text_chunks).split())
+    main_word_count = len(re.findall(r"\b\w+\b", main_text, re.UNICODE))
+
+    main_question_headings = [
+        h for h in parser.main_content_headings if is_question_heading(h)
+    ]
+
+    lead_paragraph = parser.lead_paragraph or ""
+    lead_words = len(re.findall(r"\b\w+\b", lead_paragraph, re.UNICODE))
+    lead_preview = lead_paragraph[:LEAD_PREVIEW_CHARS]
+    has_answer_first_lead = bool(lead_paragraph) and (
+        ANSWER_FIRST_MIN_WORDS <= lead_words <= ANSWER_FIRST_MAX_WORDS
+    )
+
+    stats_count = len(STATS_RE.findall(main_text))
+
+    external_links: list[str] = []
+    authority_links: list[str] = []
+    for href in parser.primary_link_hrefs:
+        resolved = urllib.parse.urljoin(final_url, href)
+        if not is_same_site(resolved, final_url):
+            external_links.append(resolved)
+            host = normalize_host(urllib.parse.urlsplit(resolved).netloc)
+            if _is_authority_host(host):
+                authority_links.append(resolved)
+
+    return {
+        "word_count": main_word_count,
+        "question_headings": main_question_headings,
+        "lead_paragraph_words": lead_words,
+        "lead_paragraph_preview": lead_preview,
+        "has_answer_first_lead": has_answer_first_lead,
+        "stats_count": stats_count,
+        "external_links_count": len(external_links),
+        "authority_outbound_links": len(authority_links),
+    }
 
 
 def _walk_json_ld_nodes(obj: Any, nodes: list[dict[str, Any]]) -> None:
@@ -944,6 +1201,44 @@ def audit_json_ld_blocks(raw_blocks: list[str]) -> dict[str, Any]:
     }
 
 
+def _detect_spa_signals(
+    spa_containers: list[dict[str, Any]],
+    noscript_texts: list[str],
+    script_srcs: list[str],
+    visible_word_count: int,
+) -> tuple[list[str], bool]:
+    """Compute SPA-shell signals and the is_js_only_spa_shell flag.
+
+    Pure helper so the SPA detection logic is unit-testable without network access.
+    Mirrors the inline logic previously embedded in analyze_html_page.
+    """
+    spa_signals: list[str] = []
+    empty_spa_root = any(c["text_length"] < 40 for c in spa_containers)
+    if empty_spa_root:
+        ids = [c["id"] for c in spa_containers if c["text_length"] < 40]
+        spa_signals.append(f"empty_spa_root:{','.join(ids)}")
+
+    noscript_js_warning = any(
+        "javascript" in txt.lower()
+        and (
+            "enable" in txt.lower() or "need" in txt.lower() or "require" in txt.lower()
+        )
+        for txt in noscript_texts
+    )
+    if noscript_js_warning:
+        spa_signals.append("noscript_requires_js")
+
+    if visible_word_count < 100 and (
+        empty_spa_root or noscript_js_warning or len(script_srcs) >= 2
+    ):
+        spa_signals.append(f"low_visible_words:{visible_word_count}")
+
+    is_spa_shell = bool(
+        visible_word_count < 100 and (empty_spa_root or noscript_js_warning)
+    )
+    return spa_signals, is_spa_shell
+
+
 def analyze_html_page(url: str, timeout: float, is_homepage: bool = False) -> dict[str, Any]:
     """Fetch and analyze a single HTML page for SSR readability and JSON-LD."""
     resp = fetch_url(
@@ -976,6 +1271,7 @@ def analyze_html_page(url: str, timeout: float, is_homepage: bool = False) -> di
             "date_signals": {"time_elements": [], "meta_dates": {}, "http_last_modified": None},
             "meta_author": None,
             "json_ld": audit_json_ld_blocks([]),
+            "main_content": _empty_main_content(),
             "discovered_internal_links": [],
         }
 
@@ -1000,24 +1296,8 @@ def analyze_html_page(url: str, timeout: float, is_homepage: bool = False) -> di
             }
         )
 
-    spa_signals: list[str] = []
-    empty_spa_root = any(c["text_length"] < 40 for c in spa_containers)
-    if empty_spa_root:
-        ids = [c["id"] for c in spa_containers if c["text_length"] < 40]
-        spa_signals.append(f"empty_spa_root:{','.join(ids)}")
-
-    noscript_js_warning = any(
-        "javascript" in txt.lower() and ("enable" in txt.lower() or "need" in txt.lower() or "require" in txt.lower())
-        for txt in parser.noscript_texts
-    )
-    if noscript_js_warning:
-        spa_signals.append("noscript_requires_js")
-
-    if visible_word_count < 100 and (empty_spa_root or noscript_js_warning or len(parser.script_srcs) >= 2):
-        spa_signals.append(f"low_visible_words:{visible_word_count}")
-
-    is_spa_shell = bool(
-        visible_word_count < 100 and (empty_spa_root or noscript_js_warning)
+    spa_signals, is_spa_shell = _detect_spa_signals(
+        spa_containers, parser.noscript_texts, parser.script_srcs, visible_word_count
     )
 
     all_headings = parser.headings["h1"] + parser.headings["h2"] + parser.headings["h3"]
@@ -1059,6 +1339,7 @@ def analyze_html_page(url: str, timeout: float, is_homepage: bool = False) -> di
         },
         "meta_author": parser.meta_author,
         "json_ld": json_ld_summary,
+        "main_content": _build_main_content(parser, resp["final_url"]),
         "discovered_internal_links": resolved_links,
     }
 
@@ -1511,8 +1792,11 @@ def compute_score_and_issues(
                 }
             )
 
-        # Question-format headings (3 pts)
-        total_q = sum(p["question_headings_count"] for p in ok_pages)
+        # Question-format headings (3 pts) — count only headings inside primary
+        # content (UI chrome widgets/search boxes/nav/forms excluded).
+        total_q = sum(
+            len(p.get("main_content", {}).get("question_headings", [])) for p in ok_pages
+        )
         if total_q >= 3:
             citability_score += 3
         elif total_q >= 1:
@@ -1523,10 +1807,59 @@ def compute_score_and_issues(
                     "severity": "medium",
                     "category": "content_citability",
                     "title": "No question-format headings for AI answer extraction",
-                    "evidence": "question_headings_count=0",
+                    "evidence": f"main_content question_headings={total_q}",
                     "recommended_fix": "Use clear question-style H2/H3 headings (e.g. 'How does X work?') paired with concise direct answers.",
                 }
             )
+
+        # Answer-First lead paragraph: primary pages without a concise 30-80 word
+        # lead paragraph in their main content.
+        pages_missing_lead = [
+            p["url"]
+            for p in ok_pages
+            if p.get("main_content", {}).get("word_count", 0) > 0
+            and not p.get("main_content", {}).get("has_answer_first_lead")
+        ]
+        if pages_missing_lead:
+            issues.append(
+                {
+                    "severity": "medium",
+                    "category": "content_citability",
+                    "title": "Primary pages lack an Answer-First lead paragraph",
+                    "evidence": (
+                        f"{len(pages_missing_lead)}/{len(ok_pages)} pages lack a "
+                        f"{ANSWER_FIRST_MIN_WORDS}-{ANSWER_FIRST_MAX_WORDS} word "
+                        "answer-first lead: " + "; ".join(pages_missing_lead[:5])
+                    ),
+                    "recommended_fix": "Open each primary page (<main>/<article>) with a concise 30-80 word answer block that directly answers the page's primary question before supporting detail.",
+                }
+        )
+
+        # Verifiable statistics / quantitative signals and external references:
+        # primary content with zero stats or zero outbound reference links.
+        pages_thin_citations = [
+            p["url"]
+            for p in ok_pages
+            if p.get("main_content", {}).get("word_count", 0) > 0
+            and (
+                p.get("main_content", {}).get("stats_count", 0) == 0
+                or p.get("main_content", {}).get("external_links_count", 0) == 0
+            )
+        ]
+        if pages_thin_citations:
+            issues.append(
+                {
+                    "severity": "medium",
+                    "category": "content_citability",
+                    "title": "Primary content lacks verifiable statistics or external references",
+                    "evidence": (
+                        f"{len(pages_thin_citations)}/{len(ok_pages)} pages have "
+                        "stats_count=0 or external_links_count=0: "
+                        + "; ".join(pages_thin_citations[:5])
+                    ),
+                    "recommended_fix": "Add quantitative signals (percentages, currency, years, multipliers) and outbound links to high-trust sources (.gov, .edu, Wikipedia, arXiv, DOI, W3C, IETF, MDN, GitHub) inside primary content.",
+                }
+        )
 
         # Lists & tables (4 pts)
         total_lists = sum(p["lists_count"] for p in ok_pages)
@@ -1677,7 +2010,81 @@ def compute_score_and_issues(
 # ---------------------------------------------------------------------------
 
 
-def run_audit(raw_url: str, max_pages: int = 5, timeout: float = 10.0) -> dict[str, Any]:
+def _competitor_advantages(target: dict[str, Any], competitor: dict[str, Any]) -> list[str]:
+    """Concrete capabilities where the competitor outscores the target."""
+    advantages: list[str] = []
+    t_disc = target["ai_discovery_files"]
+    c_disc = competitor["ai_discovery_files"]
+    t_robots = target["ai_crawler_access"]
+    c_robots = competitor["ai_crawler_access"]
+    t_jld = target["json_ld_audit"]
+    c_jld = competitor["json_ld_audit"]
+    t_pages = [p for p in target["html_readability"]["pages"] if p.get("ok")]
+    c_pages = [p for p in competitor["html_readability"]["pages"] if p.get("ok")]
+
+    if c_disc["llms_txt"]["exists"] and not t_disc["llms_txt"]["exists"]:
+        advantages.append("Competitor has /llms.txt AI discovery file")
+    if c_disc["llms_full_txt"]["exists"] and not t_disc["llms_full_txt"]["exists"]:
+        advantages.append("Competitor has /llms-full.txt companion file")
+    if c_disc["sitemap"]["exists"] and not t_disc["sitemap"]["exists"]:
+        advantages.append("Competitor has a valid XML sitemap")
+
+    for bot in CORE_SEARCH_BOTS:
+        c_st = c_robots["bots"].get(bot, "unspecified")
+        t_st = t_robots["bots"].get(bot, "unspecified")
+        if c_st == "allowed" and t_st != "allowed":
+            advantages.append(f"Competitor explicitly allows {bot} in /robots.txt")
+            break
+
+    if c_jld["has_faq_page"] and not t_jld["has_faq_page"]:
+        advantages.append("Competitor has FAQPage schema")
+    if c_jld["same_as_links"] and not t_jld["same_as_links"]:
+        advantages.append("Competitor has sameAs entity disambiguation links")
+
+    t_has_lead = any(p.get("main_content", {}).get("has_answer_first_lead") for p in t_pages)
+    c_has_lead = any(p.get("main_content", {}).get("has_answer_first_lead") for p in c_pages)
+    if c_has_lead and not t_has_lead:
+        advantages.append("Competitor has an Answer-First lead paragraph on primary pages")
+
+    t_has_cite = any(
+        p.get("main_content", {}).get("stats_count", 0) > 0
+        or p.get("main_content", {}).get("external_links_count", 0) > 0
+        for p in t_pages
+    )
+    c_has_cite = any(
+        p.get("main_content", {}).get("stats_count", 0) > 0
+        or p.get("main_content", {}).get("external_links_count", 0) > 0
+        for p in c_pages
+    )
+    if c_has_cite and not t_has_cite:
+        advantages.append("Competitor cites verifiable statistics and/or authority outbound links")
+
+    return advantages
+
+
+def _build_comparison(target: dict[str, Any], competitor: dict[str, Any]) -> dict[str, Any]:
+    """Build a competitor comparison object from two audit reports."""
+    t_score = target["score"]["total"]
+    c_score = competitor["score"]["total"]
+    t_breakdown = target["score"]["breakdown"]
+    c_breakdown = competitor["score"]["breakdown"]
+
+    category_deltas: dict[str, dict[str, int]] = {}
+    for key in t_breakdown:
+        ts = t_breakdown[key]["score"]
+        cs = c_breakdown[key]["score"]
+        category_deltas[key] = {"target": ts, "competitor": cs, "delta": ts - cs}
+
+    return {
+        "target_score": t_score,
+        "competitor_score": c_score,
+        "score_delta": t_score - c_score,
+        "category_deltas": category_deltas,
+        "competitor_advantages": _competitor_advantages(target, competitor),
+    }
+
+
+def run_audit(raw_url: str, max_pages: int = 5, timeout: float = 10.0, compare_url: str | None = None) -> dict[str, Any]:
     """Execute the full deterministic GEO audit against the target URL."""
     normalized_url = normalize_url(raw_url)
     homepage = analyze_html_page(normalized_url, timeout=timeout, is_homepage=True)
@@ -1726,7 +2133,7 @@ def run_audit(raw_url: str, max_pages: int = 5, timeout: float = 10.0) -> dict[s
         schema_summary=schema_summary,
     )
 
-    return {
+    report = {
         "target": {
             "input_url": raw_url,
             "normalized_url": normalized_url,
@@ -1745,6 +2152,22 @@ def run_audit(raw_url: str, max_pages: int = 5, timeout: float = 10.0) -> dict[s
         "json_ld_audit": schema_summary,
         "issues": issues,
     }
+
+    if compare_url:
+        try:
+            comp_normalized = normalize_url(compare_url)
+            comp_report = run_audit(comp_normalized, max_pages=max_pages, timeout=timeout)
+            report["comparison"] = _build_comparison(report, comp_report)
+        except ValueError as exc:
+            report["comparison"] = {
+                "target_score": score["total"],
+                "competitor_score": None,
+                "score_delta": None,
+                "category_deltas": {},
+                "competitor_advantages": [f"Could not audit competitor: {exc}"],
+            }
+
+    return report
 
 
 def format_pretty_report(report: dict[str, Any]) -> str:
@@ -1804,6 +2227,27 @@ def format_pretty_report(report: dict[str, Any]) -> str:
             f"| spa_shell={p['is_js_only_spa_shell']} | q_headings={p['question_headings_count']}"
         )
 
+    ok_pages_pp = [p for p in report["html_readability"]["pages"] if p.get("ok")]
+    answer_first_pages = sum(
+        1 for p in ok_pages_pp if p.get("main_content", {}).get("has_answer_first_lead")
+    )
+    total_stats = sum(
+        p.get("main_content", {}).get("stats_count", 0) for p in ok_pages_pp
+    )
+    total_ext_links = sum(
+        p.get("main_content", {}).get("external_links_count", 0) for p in ok_pages_pp
+    )
+    total_auth_links = sum(
+        p.get("main_content", {}).get("authority_outbound_links", 0)
+        for p in ok_pages_pp
+    )
+    lines.append(
+        "  [Main Content & Citation Signals] "
+        f"answer_first_leads={answer_first_pages}/{len(ok_pages_pp)} pages | "
+        f"stats_signals={total_stats} | external_links={total_ext_links} | "
+        f"authority_links={total_auth_links}"
+    )
+
     jld = report["json_ld_audit"]
     lines.append("\n[4. JSON-LD Schema Audit]")
     lines.append(
@@ -1826,6 +2270,194 @@ def format_pretty_report(report: dict[str, Any]) -> str:
             )
             lines.append(f"     Evidence: {issue['evidence']}")
             lines.append(f"     Fix:      {issue['recommended_fix']}")
+
+    comp = report.get("comparison")
+    if comp:
+        lines.append("\n[6. Competitor Comparison]")
+        lines.append(
+            f"  Target score : {comp['target_score']}/100 | Competitor score : {comp['competitor_score']}/100 | Delta : {comp['score_delta']:+d}"
+        )
+        lines.append("  Pillar               | Target | Competitor | Delta")
+        lines.append("  -------------------- | ------ | ---------- | -----")
+        for key, label in (
+            ("ai_crawlability", "AI Crawlability"),
+            ("llms_readiness", "LLMs Readiness"),
+            ("structured_data", "Structured Data"),
+            ("content_citability", "Content Citability"),
+            ("freshness_trust", "Freshness & Trust"),
+        ):
+            cd = comp["category_deltas"].get(key)
+            if cd:
+                lines.append(
+                    f"  {label:18s} | {cd['target']:6d} | {cd['competitor']:10d} | {cd['delta']:+6d}"
+                )
+        if comp["competitor_advantages"]:
+            lines.append("  Competitor advantages:")
+            for adv in comp["competitor_advantages"]:
+                lines.append(f"    - {adv}")
+
+    return "\n".join(lines)
+
+
+def build_llms_txt(report: dict[str, Any]) -> str:
+    """Generate a spec-compliant llms.txt from real audited metadata only.
+
+    Content is derived strictly from the target's homepage metadata and the
+    real URLs found in the sitemap (grouped by first URL path segment). No
+    URLs are ever invented.
+    """
+    target = report["target"]
+    pages = report["html_readability"]["pages"]
+    homepage = pages[0] if pages else {}
+    origin = target["origin"]
+    title = homepage.get("title") or origin
+    description = homepage.get("meta_description") or ""
+
+    sitemap_urls: list[str] = list(report["ai_discovery_files"]["sitemap"].get("urls", []))
+
+    # Group URLs by first path segment (root/home page gets its own group).
+    groups: dict[str, list[str]] = {}
+    order: list[str] = []
+    for u in sitemap_urls:
+        path = urllib.parse.urlsplit(u).path.strip("/")
+        seg = path.split("/")[0] if path else ""
+        if seg not in groups:
+            groups[seg] = []
+            order.append(seg)
+        groups[seg].append(u)
+
+    def label_for(url: str) -> str:
+        path = urllib.parse.urlsplit(url).path.strip("/")
+        if not path:
+            return "Home"
+        label = path.rstrip("/").split("/")[-1]
+        return label.replace("-", " ").replace("_", " ").title() or "Home"
+
+    def section_title(seg: str) -> str:
+        if not seg:
+            return "Home"
+        return seg.replace("-", " ").replace("_", " ").title()
+
+    order.sort(key=lambda s: (s != "", s))
+
+    lines: list[str] = []
+    lines.append(f"# {title}")
+    lines.append("")
+    if description:
+        lines.append(f"> {description}")
+        lines.append("")
+    lines.append(f"Source: {origin}")
+    lines.append("")
+
+    for seg in order:
+        lines.append(f"## {section_title(seg)}")
+        lines.append("")
+        for u in groups[seg]:
+            lines.append(f"- [{label_for(u)}]({u})")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def format_markdown_report(report: dict[str, Any]) -> str:
+    """Generate a shareable Markdown GEO audit report."""
+    lines: list[str] = []
+    target = report["target"]
+    score = report["score"]
+    breakdown = score["breakdown"]
+    pages = report["html_readability"]["pages"]
+    ok_pages = [p for p in pages if p.get("ok")]
+
+    lines.append("# Open-Geo Audit Report")
+    lines.append("")
+    lines.append(f"- **Target:** {target['final_url']}")
+    lines.append(f"- **Input:** {target['input_url']}")
+    lines.append(f"- **Pages audited:** {target['pages_audited']}")
+    lines.append(f"- **Overall GEO score:** {score['total']}/{score['max']}")
+    lines.append("")
+
+    lines.append("## Scorecard")
+    lines.append("")
+    lines.append("| Pillar | Score | Max |")
+    lines.append("|--------|-------|-----|")
+    for key, label in (
+        ("ai_crawlability", "AI Crawlability"),
+        ("llms_readiness", "LLMs Readiness"),
+        ("structured_data", "Structured Data"),
+        ("content_citability", "Content Citability"),
+        ("freshness_trust", "Freshness & Trust"),
+    ):
+        part = breakdown[key]
+        lines.append(f"| {label} | {part['score']} | {part['max']} |")
+    lines.append("")
+
+    lines.append("## Main Content & Citation Signals")
+    lines.append("")
+    answer_first = sum(1 for p in ok_pages if p.get("main_content", {}).get("has_answer_first_lead"))
+    total_stats = sum(p.get("main_content", {}).get("stats_count", 0) for p in ok_pages)
+    total_ext = sum(p.get("main_content", {}).get("external_links_count", 0) for p in ok_pages)
+    total_auth = sum(p.get("main_content", {}).get("authority_outbound_links", 0) for p in ok_pages)
+    lines.append(f"- **Answer-First lead pages:** {answer_first}/{len(ok_pages)}")
+    lines.append(f"- **Quantitative/stat signals:** {total_stats}")
+    lines.append(f"- **External outbound links:** {total_ext}")
+    lines.append(f"- **Authority outbound links:** {total_auth}")
+    lines.append("")
+
+    lines.append("## Per-Page Main Content")
+    lines.append("")
+    lines.append("| Page | Words | Question Headings | Lead Words | Answer-First | Stats | External Links | Authority Links |")
+    lines.append("|------|-------|-------------------|------------|--------------|-------|----------------|-----------------|")
+    for p in ok_pages:
+        mc = p.get("main_content", {})
+        lines.append(
+            f"| {p['final_url']} | {mc.get('word_count', 0)} | {len(mc.get('question_headings', []))} "
+            f"| {mc.get('lead_paragraph_words', 0)} | {mc.get('has_answer_first_lead', False)} "
+            f"| {mc.get('stats_count', 0)} | {mc.get('external_links_count', 0)} | {mc.get('authority_outbound_links', 0)} |"
+        )
+    lines.append("")
+
+    lines.append("## Prioritized Issues")
+    lines.append("")
+    issues = report["issues"]
+    if not issues:
+        lines.append("No issues detected.")
+    else:
+        for idx, issue in enumerate(issues, 1):
+            lines.append(f"### {idx}. [{issue['severity'].upper()}] {issue['title']}")
+            lines.append(f"- **Category:** {issue['category']}")
+            lines.append(f"- **Evidence:** {issue['evidence']}")
+            lines.append(f"- **Recommended fix:** {issue['recommended_fix']}")
+            lines.append("")
+    if issues:
+        lines.pop()  # remove trailing blank from last issue
+
+    comp = report.get("comparison")
+    if comp:
+        lines.append("")
+        lines.append("## Competitor Comparison")
+        lines.append("")
+        lines.append(f"- **Target score:** {comp['target_score']}/100")
+        lines.append(f"- **Competitor score:** {comp['competitor_score']}/100")
+        lines.append(f"- **Score delta:** {comp['score_delta']:+d}")
+        lines.append("")
+        lines.append("| Pillar | Target | Competitor | Delta |")
+        lines.append("|--------|--------|------------|-------|")
+        for key, label in (
+            ("ai_crawlability", "AI Crawlability"),
+            ("llms_readiness", "LLMs Readiness"),
+            ("structured_data", "Structured Data"),
+            ("content_citability", "Content Citability"),
+            ("freshness_trust", "Freshness & Trust"),
+        ):
+            cd = comp["category_deltas"].get(key)
+            if cd:
+                lines.append(f"| {label} | {cd['target']} | {cd['competitor']} | {cd['delta']:+d} |")
+        lines.append("")
+        if comp["competitor_advantages"]:
+            lines.append("### Competitor advantages")
+            lines.append("")
+            for adv in comp["competitor_advantages"]:
+                lines.append(f"- {adv}")
 
     return "\n".join(lines)
 
@@ -1853,6 +2485,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print a concise human-readable terminal report instead of JSON",
     )
+    parser.add_argument(
+        "--compare",
+        metavar="URL",
+        help="Also audit a competitor URL and include a side-by-side comparison",
+    )
+    parser.add_argument(
+        "--export-llms",
+        metavar="FILEPATH",
+        help="Generate and write a spec-compliant llms.txt to this file path",
+    )
+    parser.add_argument(
+        "--report",
+        metavar="FILEPATH",
+        help="Generate and write a Markdown GEO audit report to this file path",
+    )
     return parser
 
 
@@ -1878,7 +2525,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--timeout must be positive")
 
     try:
-        report = run_audit(args.url, max_pages=args.max_pages, timeout=args.timeout)
+        report = run_audit(
+            args.url,
+            max_pages=args.max_pages,
+            timeout=args.timeout,
+            compare_url=args.compare,
+        )
     except ValueError as exc:
         print(json.dumps({"error": str(exc)}, indent=2), file=sys.stderr)
         return 2
@@ -1887,6 +2539,17 @@ def main(argv: list[str] | None = None) -> int:
         print(format_pretty_report(report))
     else:
         print(json.dumps(report, indent=2, ensure_ascii=False))
+
+    # Optional file exports (independent of --pretty / JSON output).
+    if args.export_llms:
+        llms_text = build_llms_txt(report)
+        with open(args.export_llms, "w", encoding="utf-8") as fh:
+            fh.write(llms_text)
+    if args.report:
+        md_text = format_markdown_report(report)
+        with open(args.report, "w", encoding="utf-8") as fh:
+            fh.write(md_text)
+
     return 0
 
 

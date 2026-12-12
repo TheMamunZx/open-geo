@@ -97,6 +97,50 @@ Maximum (non-SPA) = 6 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 3 + 2 + 2 + 2 + 1 = 25.
 
 Maximum = 3 + 2 + 2 + 2 + 1 = 10.
 
+## Main Content & Citation Signals
+
+The script performs a UI-chrome-aware extraction of each page's primary content so that
+boilerplate (navigation, headers, footers, sidebars, forms, dialogs) is never mistaken for
+editorial content.
+
+### UI-chrome-free main content (`main_content`)
+
+The HTML parser tracks whether it is inside a chrome tag (`<nav>`, `<header>`, `<footer>`,
+`<aside>`, `<form>`, `<dialog>`) or primary content (`<article>`, a clean `<main>` landmark, or
+non-chrome `<body>`). A `<main>` that itself wraps chrome descendants is treated as a full-page
+shell wrapper, not a content landmark. Per page, `main_content` reports:
+
+- **`word_count`** — visible words excluding chrome/nav/header/footer/aside/form.
+- **`question_headings`** — H2/H3 question-style headings found only inside primary content
+  (UI widgets, search boxes, navs, and forms ignored).
+- **`lead_paragraph_words`** & **`lead_paragraph_preview`** (first 160 chars) — the first
+  substantive paragraph (`<p>` with >= 15 words) inside primary content.
+- **`has_answer_first_lead`** — `true` when a substantive lead paragraph exists in primary
+  content with 30–80 words (a clear, concise answer block).
+
+### Answer-First lead (30–80 words)
+
+AI engines extract direct answers, not homepage tours. Every primary page should open with a
+concise 30–80 word answer block that directly answers the page's primary question before any
+supporting detail or UI chrome. The script awards `has_answer_first_lead = true` only when the
+lead paragraph lands within that range, and emits a medium finding ("Primary pages lack an
+Answer-First lead paragraph") when primary pages are missing it.
+
+### Citation Signals
+
+Citation signals are scanned inside primary content only (dates in footers/copyright are excluded):
+
+- **`stats_count`** — concrete quantitative/data signals: percentages (`42%`), currency
+  (`$1,200`), scale numbers (`1.5M`, `3k`), multipliers (`3x`), years with context (`2024`),
+  and numeric comparisons (`>= 50`, `more than 50`).
+- **`external_links_count`** — external outbound links in primary content.
+- **`authority_outbound_links`** — high-trust outbound domains: `.gov`, `.edu`,
+  `wikipedia.org`, `wikidata.org`, `arxiv.org`, `doi.org`, `github.com`, `w3.org`,
+  `ietf.org`, `developer.mozilla.org`.
+
+A medium finding ("Primary content lacks verifiable statistics or external references") is
+emitted when a primary page has `stats_count == 0` or `external_links_count == 0`.
+
 ## AI crawler nuance: search/retrieval bots vs. model-training bots
 
 Not all AI bots serve the same purpose. Blocking the wrong class silently kills AI search
