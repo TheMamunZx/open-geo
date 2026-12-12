@@ -39,4 +39,4 @@ jobs:
 
       - name: Verify SKILL.md frontmatter declares name: open-geo
         run: |
-          head -n 1 skills/open-geo/SKILL.md | grep -q '^name: open-geo$'
+          grep -q '^name: open-geo$' skills/open-geo/SKILL.md
