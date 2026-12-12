@@ -37,6 +37,6 @@ jobs:
           test -f skills/open-geo/references/geo-rubric.md
           test -f skills/open-geo/references/schema-templates.md
 
-      - name: Verify SKILL.md frontmatter declares name: open-geo
+      - name: "Verify SKILL.md frontmatter (name: open-geo)"
         run: |
           grep -q '^name: open-geo$' skills/open-geo/SKILL.md
