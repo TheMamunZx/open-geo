@@ -100,6 +100,34 @@ Useful flags:
   containing the scorecard, main content & citation signals, prioritized issues, and the
   competitor comparison table when `--compare` is used.
 
+#### Sample output
+
+Excerpt from `geo_audit.py https://example.com --pretty`:
+
+```text
+========================================================================
+OPEN-GEO AUDIT REPORT | Score: 20/100
+Target: https://example.com/ (pages audited: 1)
+========================================================================
+
+[Score Breakdown]
+  - AI Crawlability   : 12 / 25
+  - LLMs Readiness    :  0 / 15
+  - Structured Data   :  0 / 25
+  - Content Citability:  3 / 25
+  - Freshness & Trust :  5 / 10
+
+[1. AI Crawler Access] (/robots.txt status=404, exists=False)
+  Bots: GPTBot=unspecified, OAI-SearchBot=unspecified, ChatGPT-User=unspecified, ClaudeBot=unspecified, Claude-Web=unspecified
+        PerplexityBot=unspecified, Google-Extended=unspecified, Googlebot=unspecified, Applebot-Extended=unspecified, CCBot=unspecified
+  Sitemaps in robots.txt: 0
+
+[2. AI Discovery Files]
+  - /llms.txt      : exists=False (status=404, headings=0, links=0)
+  - /llms-full.txt : exists=False (status=404)
+  - /sitemap.xml   : exists=False (status=404, urls=0, sampled=0)
+```
+
 ## GEO audit breakdown
 
 The deterministic score is 0–100 across five categories:
@@ -139,8 +167,17 @@ JSON-LD / `llms.txt` / `robots.txt` templates live in
 ```
 open-geo/
 ├── .github/
-│   └── workflows/
-│       └── ci.yml                # GitHub Actions CI (Python 3.11 + 3.12)
+│   ├── ISSUE_TEMPLATE/
+│   │   ├── bug_report.md        # Bug report template
+│   │   └── feature_request.md   # Feature request template
+│   ├── workflows/
+│   │   └── ci.yml               # GitHub Actions CI (Python 3.11 + 3.12)
+│   ├── CODE_OF_CONDUCT.md       # Contributor Covenant v2.1 summary
+│   ├── CONTRIBUTING.md          # Local tests, stdlib-only & PR guide
+│   ├── PULL_REQUEST_TEMPLATE.md # PR checklist
+│   └── SECURITY.md              # Vulnerability reporting policy
+├── .gitattributes               # Enforces LF line endings
+├── .gitignore
 ├── install.ps1                  # Windows PowerShell installer
 ├── install.sh                   # macOS / Linux / Git Bash installer
 ├── README.md
@@ -178,8 +215,3 @@ Treat the score as a prioritized to-do list, not a grade.
 ## License
 
 [MIT](LICENSE) © 2026 TheMamunZx
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
-associated documentation files (the "Software"), to deal in the Software without restriction, subject
-to the conditions in the [LICENSE](LICENSE) file. The software is provided "as is", without warranty
-of any kind.
