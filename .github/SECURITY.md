@@ -15,8 +15,8 @@ Relevant security issues include:
 
 | Version | Supported |
 | --- | --- |
-| `1.1.x` (latest) | Yes |
-| `< 1.1.0` | No |
+| `1.0.x` (latest) | Yes |
+| `< 1.0.1` | No |
 
 ## Reporting a vulnerability
 

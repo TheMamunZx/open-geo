@@ -141,7 +141,7 @@ The deterministic score is 0–100 across five categories:
 | Freshness & Trust | 10 | Date signals, HTTPS, author attribution |
 | **Total** | **100** | |
 
-## v1.1.0 — Smart content parsing, compare mode, and exporters
+## v1.0.1 — Smart content parsing, compare mode, and exporters
 
 - **UI-chrome-free main content:** question headings, answer-first leads, and citation signals are
   extracted from primary content (`<article>`/clean `<main>`/`<body>`) only — UI chrome

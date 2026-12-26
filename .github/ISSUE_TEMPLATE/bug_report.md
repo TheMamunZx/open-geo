@@ -28,7 +28,7 @@ python3 skills/open-geo/scripts/geo_audit.py <url> [flags]
 
 - **Python version:** <!-- e.g. 3.12.7 -->
 - **OS:** <!-- e.g. Windows 11, Ubuntu 24.04, macOS 15 -->
-- **open-geo version / commit:** <!-- e.g. v1.1.1 -->
+- **open-geo version / commit:** <!-- e.g. v1.0.2 -->
 
 ## Actual output
 
